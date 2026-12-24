@@ -212,7 +212,7 @@ def find_record(identity, fetcher=fetch):
 
 def blob_sha256(root, revision, name, memo):
     """SHA-256 and bytes of a file at a revision, memoised by blob id."""
-    oid = git(root, "rev-parse", "--verify", "--quiet", f"{revision}:{name}", quiet=True)
+    oid = git(root, "rev-parse", "--verify", "--quiet", f"{revision}:./{name}", quiet=True)
     if oid not in memo:
         if git(root, "cat-file", "-t", oid) != "blob" or int(git(root, "cat-file", "-s", oid)) > MAX_JSON:
             raise ValueError(f"expected a bounded file: {name} at {revision}")
@@ -222,8 +222,8 @@ def blob_sha256(root, revision, name, memo):
 
 
 def identity_at(root, revision, memo):
-    """The build inputs of a commit, from Git objects, in the form of current_identity."""
-    tree = git(root, "rev-parse", "--verify", "--quiet", f"{revision}:src", quiet=True)
+    """Read a commit's build inputs relative to the project directory."""
+    tree = git(root, "rev-parse", "--verify", "--quiet", f"{revision}:./src", quiet=True)
     if not SHA40.fullmatch(tree):
         raise ValueError(f"invalid src Git tree at {revision}")
     return {
@@ -350,21 +350,17 @@ def published(artifact):
         return None
 
 
-def registered(cache, entries):
-    """Map entries already registered in this cache with the same artifact
-    (outputs/<scope>/<hash>.json naming it). Others are (re)written by `lake cache add`."""
-    wanted = dict(entries)
+def registered(cache, package, entries):
+    """Return inputs whose Lake output mapping for this package names the expected artifact."""
+    outputs = cache / "outputs" / package
     have = set()
-    for directory, _, files in os.walk(cache / "outputs"):
-        for name in files:
-            input_hash = name[:-5]
-            if name.endswith(".json") and input_hash in wanted and input_hash not in have:
-                try:
-                    text = (Path(directory) / name).read_text()
-                except (OSError, UnicodeDecodeError):
-                    continue
-                if wanted[input_hash][:-5] in text:
-                    have.add(input_hash)
+    for input_hash, artifact in entries:
+        try:
+            output = decode((outputs / f"{input_hash}.json").read_bytes())
+        except (OSError, ValueError):
+            continue
+        if isinstance(output, dict) and "schemaVersion" in output and output.get("data") == artifact:
+            have.add(input_hash)
     return have
 
 
@@ -491,9 +487,10 @@ def consume(root, cache, record, identity, workers=24, fetcher=fetch, baseline=N
     env.update(LAKE_CONFIG=str(root / "lakefile.toml"), LAKE_CACHE_DIR=str(cache),
                LAKE_RESTORE_ARTIFACTS="true", ELAN_TOOLCHAIN=identity["toolchain"])
     env["RUST_MIN_STACK"] = str(max(int(env.get("RUST_MIN_STACK", "0")), 8388608))
-    service = tomllib.loads((root / "lakefile.toml").read_text()).get("cache", {}).get("defaultService")
+    config = tomllib.loads((root / "lakefile.toml").read_text())
+    service = config.get("cache", {}).get("defaultService")
     entries = [decode(line) for line in contents.splitlines()[1:]]
-    have = registered(cache, entries)
+    have = registered(cache, config["name"], entries)
     fresh = [entry for entry in entries if entry[0] not in have]
     print(f"Fetching {PROJECT} build cache {record['candidate_head']} for "
           f"{'baseline' if baseline else 'current'} build inputs: "
@@ -532,9 +529,10 @@ def consume(root, cache, record, identity, workers=24, fetcher=fetch, baseline=N
     for directory in dict.fromkeys(base for job in jobs for base in job["base"]):
         Path(directory).mkdir(parents=True, exist_ok=True)
     clear_output_hashes(root, modules)
-    lean = Path(subprocess.check_output(["elan", "which", "lean"], cwd=root, env=env, text=True).strip())
+    lean_prefix = subprocess.check_output(["lake", "env", "lean", "--print-prefix"],
+                                          cwd=root, env=env, text=True).strip()
     print(f"Unpacking {len(jobs)} modules with stock leantar ({workers} workers)...", flush=True)
-    subprocess.run([str(lean.with_name("leantar")), "--jobs", str(workers), "-f", "-x", "-j", "-"],
+    subprocess.run([str(Path(lean_prefix) / "bin" / "leantar"), "--jobs", str(workers), "-f", "-x", "-j", "-"],
                    input=json.dumps(jobs), text=True, cwd=root, env=env, check=True)
     if baseline:
         print(f"Restored {len(jobs)} of {len(modules)} baseline modules; lake build compiles those whose"

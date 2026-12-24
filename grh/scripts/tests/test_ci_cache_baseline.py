@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Tests of the baseline fallback of scripts/ci-cache-get.py, without network access.
+"""Tests of cache registration and the baseline fallback in scripts/ci-cache-get.py.
 
-Run as `python3 -I scripts/tests/test_ci_cache_baseline.py`. Each test builds a small Git
+Run as `python3 -I scripts/tests/test_ci_cache_baseline.py`. The baseline tests build a small Git
 repository with the project layout and a fake public cache that has records for chosen inputs.
 """
 import gzip
@@ -59,6 +59,30 @@ def publish(store, identity, head):
     return record
 
 
+class Registration(unittest.TestCase):
+    def test_only_current_package_and_expected_output_count(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / "outputs" / "GRH"
+            other = root / "outputs" / "TauCeti"
+            project.mkdir(parents=True)
+            other.mkdir()
+            artifact = "0123456789abcdef.ltar"
+            entries = [(f"{n:016x}", artifact) for n in range(5)]
+            output = {"schemaVersion": "2026-02-25", "data": artifact}
+
+            def mapping(package, index):
+                return package / (entries[index][0] + ".json")
+
+            mapping(project, 0).write_text(json.dumps(output))
+            mapping(other, 1).write_text(json.dumps(output))
+            mapping(project, 2).write_text(json.dumps({**output, "scope": artifact,
+                                                       "data": "fedcba9876543210.ltar"}))
+            mapping(project, 3).write_text('{"data": "' + artifact)
+            # The fifth input has never been registered in either package.
+            self.assertEqual(cache.registered(root, "GRH", entries), {entries[0][0]})
+
+
 class Baseline(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -99,6 +123,23 @@ class Baseline(unittest.TestCase):
         cache.validated_blobs(record, baseline, self.fetcher)
         with self.assertRaises(ValueError):
             cache.validated_blobs(record, identity, self.fetcher)
+
+    def test_nearest_published_ancestor_for_nested_project(self):
+        project = self.root / "grh"
+        first = commit(project, {"lakefile.toml": LAKEFILE, "lake-manifest.json": "{}\n",
+                                 "lean-toolchain": "leanprover/lean4:v4.37.0-rc1\n",
+                                 "src/A.lean": "-- published\n"}, "published nested project")
+        published = cache.current_identity(project)
+        publish(self.store, published, first)
+        older = {**published, "source_tree": "1" * 40}
+        publish(self.store, older, "2" * 40)
+        commit(project, {"src/A.lean": "-- new source\n"}, "change nested project")
+        self.pin(older)
+
+        record, baseline = cache.find_baseline(project, cache.current_identity(project), "main", 200,
+                                               self.fetcher)
+        self.assertEqual(record["candidate_head"], first)
+        self.assertEqual(baseline, published)
 
     def test_pinned_when_no_ancestor_is_published(self):
         first = self.base()
