@@ -1,27 +1,29 @@
 #!/usr/bin/env python3
 """Download every artifact named in a Lake map that is missing from a local Lake cache.
 
-Copied from scripts/rh-buildq/fetch-artifacts.py of leanprover-community/riemann-hypothesis
-(main); only the default URL differs.
+Adapted from scripts/rh-buildq/fetch-artifacts.py of leanprover-community/riemann-hypothesis.
 
 usage: fetch-artifacts.py <map.jsonl> <cache-dir> [--sha256 <file> [--verify-existing]]
                           [--base-url <url>] [--user-agent <agent>] [--report <file>]
 Stock Lake 4.37 does not download artifacts lazily during `lake build`: a mapped module whose
 artifact is absent locally is simply compiled. So restores must prefetch. One curl process
-downloads up to 500 files at a time (fd soft limit raised to match) and retries transport
+downloads up to 500 files at a time, within the process's file limit, and retries transport
 errors and CDN 5xx. Files land in <cache-dir>/artifacts/<hash16>.ltar atomically, so a file
 there is always complete. Objects are content-addressed and write-once (If-None-Match) in R2.
 --sha256 names a JSON object {"<hash16>.ltar": "<sha256>"} (e.g. from a CI module manifest):
 those downloads are verified before they are moved into the cache, and a mismatch is discarded
 and downloaded again. With --verify-existing, artifacts already in the cache are checked too
-(a symlink or mismatch is removed and downloaded again). Up to three passes; exit 1 if anything
-is still missing. curl's error lines (one per failed attempt, retries included) are grouped by
-error code and printed once per pass. --report writes the last pass's curl exit code, those
-groups and its SHA-256 failure count as JSON. scripts/ci-cache-get.py (`lake exe cache get`)
-uses this with its own --user-agent and puts the report in its final error.
+(a symlink or mismatch is removed and downloaded again). Removal and replacement share a cache
+lock, so a stale check cannot remove a concurrent restore's replacement. Up to three passes;
+exit 1 if anything is still missing. curl's error lines (one per failed attempt, retries
+included) are grouped by error code and printed once per pass. --report writes the last pass's
+curl exit code, those groups and its SHA-256 failure count as JSON. scripts/ci-cache-get.py
+(`lake exe cache get`) uses this report on failure.
 """
+import fcntl
 import hashlib, json, os, re, resource, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 PUBLIC = "https://rh-cache.taucetiproject.org/artifacts/leanprover-community/riemann-hypothesis-grh-lean/grh/"
@@ -50,6 +52,22 @@ def sha256(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def transfer_limit():
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = 65536 if hard == resource.RLIM_INFINITY else min(hard, 65536)
+    if soft != resource.RLIM_INFINITY and soft < want:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+            soft = want
+        except (OSError, ValueError):
+            pass  # Keep the usable soft limit if the host refuses the increase.
+    if soft == resource.RLIM_INFINITY:
+        return PARALLEL
+    # Each active transfer can hold a socket and an output file. Leave descriptors
+    # for curl's resolver, the event loop, standard streams and other open files.
+    return max(1, min(PARALLEL, (soft - 16) // 2))
+
+
 def option(args, name, default=None):
     if name not in args:
         return default
@@ -57,6 +75,24 @@ def option(args, name, default=None):
     value = args[i + 1]
     del args[i:i + 2]
     return value
+
+
+def artifact_status(path, digest):
+    if path.is_symlink():
+        return "corrupt"
+    if not path.is_file():
+        return "missing"
+    try:
+        return "ok" if digest is None or sha256(path) == digest else "corrupt"
+    except FileNotFoundError:
+        return "missing"
+
+
+@contextmanager
+def cache_update_lock(cache):
+    with (cache.parent / ".fetch-artifacts.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def main():
@@ -71,10 +107,8 @@ def main():
         args.remove("--verify-existing")
     mapping, cache = Path(args[0]), Path(args[1]) / "artifacts"
     cache.mkdir(parents=True, exist_ok=True)
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    want = 65536 if hard == resource.RLIM_INFINITY else min(hard, 65536)
-    if soft != resource.RLIM_INFINITY and soft < want:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    parallel = transfer_limit()
+    hash_workers = min(32, parallel)
     lines = mapping.read_text().splitlines()[1:]
     names = sorted({json.loads(l)[1] for l in lines if l})
 
@@ -82,13 +116,17 @@ def main():
         p = cache / n
         if not verify_existing:
             return p.exists()
-        if p.is_symlink() or (p.exists() and n in digests and sha256(p) != digests[n]):
-            print(f"fetch-artifacts: discarding corrupt local {n}", flush=True)
-            p.unlink()
-            return False
-        return p.is_file()
+        status = artifact_status(p, digests.get(n))
+        if status != "corrupt":
+            return status == "ok"
+        with cache_update_lock(cache):
+            status = artifact_status(p, digests.get(n))
+            if status == "corrupt":
+                print(f"fetch-artifacts: discarding corrupt local {n}", flush=True)
+                p.unlink(missing_ok=True)
+            return status == "ok"
 
-    with ThreadPoolExecutor(32) as pool:
+    with ThreadPoolExecutor(hash_workers) as pool:
         missing = [n for n, ok in zip(names, pool.map(present, names)) if not ok]
     print(f"fetch-artifacts: {len(names)} mapped, {len(missing)} missing locally", flush=True)
     code, errors, corrupt = 0, [], []
@@ -101,7 +139,7 @@ def main():
             r = subprocess.run(["curl", "--disable", "--fail", "--silent", "--show-error", "--location",
                                 "--user-agent", agent, "--retry", "5", "--retry-all-errors",
                                 "--connect-timeout", "30", "--max-time", "600",
-                                "--parallel", "--parallel-max", str(PARALLEL), "--config", str(conf)],
+                                "--parallel", "--parallel-max", str(parallel), "--config", str(conf)],
                                stderr=subprocess.PIPE, text=True, errors="replace")
             code, errors = r.returncode, curl_errors(r.stderr)
 
@@ -113,14 +151,15 @@ def main():
                     p.unlink()
                     return "corrupt"
                 os.chmod(p, 0o444)
-                os.replace(p, cache / n)
+                with cache_update_lock(cache):
+                    os.replace(p, cache / n)
                 return "ok"
 
-            with ThreadPoolExecutor(32) as pool:
+            with ThreadPoolExecutor(hash_workers) as pool:
                 results = list(pool.map(settle, missing))
         corrupt = [n for n, s in zip(missing, results) if s == "corrupt"]
-        missing = [n for n, s in zip(missing, results) if s != "ok"]
-        print(f"fetch-artifacts: pass {attempt}: downloaded {len(results) - len(missing)}/{len(results)}"
+        missing = [n for n, s in zip(missing, results) if s != "ok" and not present(n)]
+        print(f"fetch-artifacts: pass {attempt}: downloaded {results.count('ok')}/{len(results)}"
               f" (curl exit {code}; {len(corrupt)} failed SHA-256 verification)", flush=True)
         for count, line in errors[:5]:
             print(f"fetch-artifacts: {line}" + (f" (reported {count} times)" if count > 1 else ""), flush=True)
